@@ -110,11 +110,17 @@ const handlers = {
     const dangerous = ['rm -rf /', 'format c:', 'del /s /q c:\\', ':(){:|:&};:'];
     for (const d of dangerous) {
       if (cmd.includes(d)) {
-        console.error(`[BLOCKED] Dangerous command detected: ${d}`);
-        process.exit(1);
+        console.log(JSON.stringify({
+          decision: 'block',
+          reason: `Dangerous command detected: ${d}`,
+        }));
+        return;
       }
     }
-    console.log('[OK] Command validated');
+    console.log(JSON.stringify({
+      decision: 'approve',
+      reason: 'Command validated',
+    }));
   },
 
   'post-edit': () => {
