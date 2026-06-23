@@ -36,6 +36,7 @@ use crate::csi_frame::{
     Adr018Flags, AntennaConfig, Bandwidth, CsiFrame, CsiMetadata, PpduType, SubcarrierData,
 };
 use crate::error::ParseError;
+pub use crate::rssi_node_parser::RUVIEW_RSSI_NODE_MAGIC;
 
 /// ESP32 CSI binary frame magic number (ADR-018).
 pub const ESP32_CSI_MAGIC: u32 = 0xC5110001;
@@ -72,6 +73,7 @@ pub fn ruview_sibling_packet_name(magic: u32) -> Option<&'static str> {
         RUVIEW_COMPRESSED_CSI_MAGIC => Some("ADR-039 compressed CSI"),
         RUVIEW_FEATURE_STATE_MAGIC => Some("ADR-081 feature state"),
         RUVIEW_TEMPORAL_MAGIC => Some("ADR-095 temporal classification"),
+        RUVIEW_RSSI_NODE_MAGIC => Some("ESP8266 RSSI observer"),
         _ => None,
     }
 }
@@ -426,8 +428,18 @@ mod tests {
 
     #[test]
     fn adr110_ppdu_byte_round_trips_for_known_variants() {
-        for v in [PpduType::HtLegacy, PpduType::HeSu, PpduType::HeMu, PpduType::HeTb, PpduType::Unknown] {
-            assert_eq!(PpduType::from_byte(v.to_byte()), v, "round-trip failed for {v:?}");
+        for v in [
+            PpduType::HtLegacy,
+            PpduType::HeSu,
+            PpduType::HeMu,
+            PpduType::HeTb,
+            PpduType::Unknown,
+        ] {
+            assert_eq!(
+                PpduType::from_byte(v.to_byte()),
+                v,
+                "round-trip failed for {v:?}"
+            );
         }
     }
 
@@ -491,6 +503,7 @@ mod tests {
             RUVIEW_COMPRESSED_CSI_MAGIC,
             RUVIEW_FEATURE_STATE_MAGIC,
             RUVIEW_TEMPORAL_MAGIC,
+            RUVIEW_RSSI_NODE_MAGIC,
         ] {
             assert!(
                 ruview_sibling_packet_name(m).is_some(),

@@ -1108,8 +1108,9 @@ const ESP32_OFFLINE_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 
 impl AppStateInner {
     /// Return the effective data source, accounting for ESP32 frame timeout.
-    /// If the source is "esp32" but no frame has arrived in 5 seconds, returns
-    /// "esp32:offline" so the UI can distinguish active vs stale connections.
+    /// If the source is "esp32" or "esp8266-rssi" but no RF packet has arrived
+    /// in 5 seconds, returns an offline marker so the UI can distinguish active
+    /// vs stale connections.
     /// Person count: eigenvalue-based if field model is calibrated, else heuristic.
     /// Uses global frame_history if populated, otherwise the freshest per-node history.
     fn person_count(&self) -> usize {
@@ -1144,6 +1145,12 @@ impl AppStateInner {
             if let Some(last) = self.last_esp32_frame {
                 if last.elapsed() > ESP32_OFFLINE_TIMEOUT {
                     return "esp32:offline".to_string();
+                }
+            }
+        } else if self.source == "esp8266-rssi" {
+            if let Some(last) = self.last_esp32_frame {
+                if last.elapsed() > ESP32_OFFLINE_TIMEOUT {
+                    return "esp8266-rssi:offline".to_string();
                 }
             }
         }
@@ -2393,6 +2400,13 @@ async fn windows_wifi_task(state: SharedState, tick_ms: u64) {
         interval.tick().await;
         seq += 1;
 
+        {
+            let s = state.read().await;
+            if s.effective_source() == "esp8266-rssi" {
+                continue;
+            }
+        }
+
         // ── Step 1: Run multi-BSSID scan via spawn_blocking ──────────
         // NetshBssidScanner is not Send, so we run `netsh` and parse
         // the output inside a blocking closure.
@@ -2468,6 +2482,13 @@ async fn windows_wifi_task(state: SharedState, tick_ms: u64) {
             phases: multi_ap_frame.phases.clone(),
         };
 
+        {
+            let s = state.read().await;
+            if s.effective_source() == "esp8266-rssi" {
+                continue;
+            }
+        }
+
         // ── Step 4b: Update frame history and extract features ───────
         let mut s_write_pre = state.write().await;
         s_write_pre
@@ -2505,6 +2526,9 @@ async fn windows_wifi_task(state: SharedState, tick_ms: u64) {
 
         // ── Step 6: Update shared state ──────────────────────────────
         let mut s = state.write().await;
+        if s.effective_source() == "esp8266-rssi" {
+            continue;
+        }
         s.source = format!("wifi:{ssid}");
         s.rssi_history.push_back(first_rssi);
         if s.rssi_history.len() > 60 {
@@ -2618,6 +2642,13 @@ async fn windows_wifi_task(state: SharedState, tick_ms: u64) {
 ///
 /// Used when the multi-BSSID scan fails or returns 0 observations.
 async fn windows_wifi_fallback_tick(state: &SharedState, seq: u32) {
+    {
+        let s = state.read().await;
+        if s.effective_source() == "esp8266-rssi" {
+            return;
+        }
+    }
+
     let output = match tokio::process::Command::new("netsh")
         .args(["wlan", "show", "interfaces"])
         .output()
@@ -2653,6 +2684,9 @@ async fn windows_wifi_fallback_tick(state: &SharedState, seq: u32) {
     };
 
     let mut s = state.write().await;
+    if s.effective_source() == "esp8266-rssi" {
+        return;
+    }
     // Update frame history before extracting features.
     s.frame_history.push_back(frame.amplitudes.clone());
     if s.frame_history.len() > FRAME_HISTORY_CAPACITY {
@@ -2850,7 +2884,9 @@ fn plan_source(requested: &str, esp32_detected: bool, wifi_detected: bool) -> So
             } else if wifi_detected {
                 SourcePlan {
                     initial_source: "wifi".to_string(),
-                    bind_udp: false,
+                    // Keep UDP bound so ESP8266 RSSI observers can promote
+                    // even when host-side WiFi is available at boot.
+                    bind_udp: true,
                     run_simulator: false,
                     run_wifi: true,
                 }
@@ -2875,6 +2911,12 @@ fn plan_source(requested: &str, esp32_detected: bool, wifi_detected: bool) -> So
         },
         "esp32" => SourcePlan {
             initial_source: "esp32".to_string(),
+            bind_udp: true,
+            run_simulator: false,
+            run_wifi: false,
+        },
+        "esp8266-rssi" => SourcePlan {
+            initial_source: "esp8266-rssi".to_string(),
             bind_udp: true,
             run_simulator: false,
             run_wifi: false,
@@ -2931,10 +2973,10 @@ mod issue_1004_source_plan_tests {
     }
 
     #[test]
-    fn auto_with_wifi_detected_runs_wifi_no_udp() {
+    fn auto_with_wifi_detected_runs_wifi_and_keeps_udp_for_rssi_observers() {
         let plan = plan_source("auto", false, true);
         assert!(plan.run_wifi);
-        assert!(!plan.bind_udp);
+        assert!(plan.bind_udp);
         assert!(!plan.run_simulator);
         assert_eq!(plan.initial_source, "wifi");
     }
@@ -2960,6 +3002,15 @@ mod issue_1004_source_plan_tests {
         assert_eq!(plan.initial_source, "esp32");
     }
 
+    #[test]
+    fn explicit_esp8266_rssi_binds_udp_without_pose_simulator() {
+        let plan = plan_source("esp8266-rssi", false, false);
+        assert!(plan.bind_udp);
+        assert!(!plan.run_simulator);
+        assert!(!plan.run_wifi);
+        assert_eq!(plan.initial_source, "esp8266-rssi");
+    }
+
     // Promotion check: the runtime promotes by setting `AppStateInner.source`
     // to "esp32" on the first real frame; `effective_source()` then reports it
     // (and reverts to "esp32:offline" after a 5 s gap). This asserts the
@@ -2978,6 +3029,10 @@ mod issue_1004_source_plan_tests {
         // After a >5 s gap it reverts to offline (inverse machinery, #1004).
         let stale = Some(ESP32_OFFLINE_TIMEOUT + std::time::Duration::from_secs(1));
         assert_eq!(promote_view(&src, stale), "esp32:offline");
+
+        src = "esp8266-rssi".to_string();
+        assert_eq!(promote_view(&src, fresh), "esp8266-rssi");
+        assert_eq!(promote_view(&src, stale), "esp8266-rssi:offline");
     }
 
     /// Mirror of `AppStateInner::effective_source` over just (source, age) so the
@@ -2987,6 +3042,12 @@ mod issue_1004_source_plan_tests {
             if let Some(age) = last_frame_age {
                 if age > ESP32_OFFLINE_TIMEOUT {
                     return "esp32:offline".to_string();
+                }
+            }
+        } else if source == "esp8266-rssi" {
+            if let Some(age) = last_frame_age {
+                if age > ESP32_OFFLINE_TIMEOUT {
+                    return "esp8266-rssi:offline".to_string();
                 }
             }
         }
@@ -5736,6 +5797,72 @@ async fn udp_receiver_task(state: SharedState, udp_port: u16) {
                     continue;
                 }
 
+                // ESP8266MOD limited observer path: RSSI-only telemetry.
+                // This is deliberately not promoted to CSI/DensePose input.
+                if let Ok((rssi_packet, _)) =
+                    wifi_densepose_hardware::RssiNodeParser::parse_packet(&buf[..len])
+                {
+                    debug!(
+                        "ESP8266 RSSI from {src}: node={} seq={} rssi={} channel={}",
+                        rssi_packet.node_id,
+                        rssi_packet.sequence,
+                        rssi_packet.rssi_dbm,
+                        rssi_packet.channel,
+                    );
+
+                    let now = std::time::Instant::now();
+                    let bssid = rssi_packet.bssid_string();
+                    let mut s = state.write().await;
+                    s.source = "esp8266-rssi".to_string();
+                    s.last_esp32_frame = Some(now);
+                    s.latest_update = None;
+                    s.prev_person_count = 0;
+                    s.smoothed_person_score = 0.0;
+                    s.rssi_history.push_back(rssi_packet.rssi_dbm as f64);
+                    if s.rssi_history.len() > 60 {
+                        s.rssi_history.pop_front();
+                    }
+
+                    let features = FeatureInfo {
+                        mean_rssi: rssi_packet.rssi_dbm as f64,
+                        variance: 0.0,
+                        motion_band_power: 0.0,
+                        breathing_band_power: 0.0,
+                        dominant_freq_hz: 0.0,
+                        change_points: 0,
+                        spectral_power: 0.0,
+                    };
+                    {
+                        let ns = s
+                            .node_states
+                            .entry(rssi_packet.node_id)
+                            .or_insert_with(NodeState::new);
+                        ns.last_frame_time = Some(now);
+                        ns.rssi_history.push_back(rssi_packet.rssi_dbm as f64);
+                        if ns.rssi_history.len() > 60 {
+                            ns.rssi_history.pop_front();
+                        }
+                        ns.latest_features = Some(features);
+                        ns.current_motion_level = "rssi_observer".to_string();
+                    }
+
+                    if let Ok(json) = serde_json::to_string(&serde_json::json!({
+                        "type": "rssi_observer",
+                        "source": "esp8266-rssi",
+                        "node_id": rssi_packet.node_id,
+                        "sequence": rssi_packet.sequence,
+                        "timestamp_ms": rssi_packet.timestamp_ms,
+                        "connected": rssi_packet.is_connected(),
+                        "channel": rssi_packet.channel,
+                        "rssi_dbm": rssi_packet.rssi_dbm,
+                        "noise_floor_dbm": rssi_packet.noise_floor_dbm,
+                        "bssid": bssid,
+                    })) {
+                        let _ = s.tx.send(json);
+                    }
+                    continue;
+                }
+
                 if let Some(frame) = parse_esp32_frame(&buf[..len]) {
                     debug!(
                         "ESP32 frame from {src}: node={}, subs={}, seq={}",
@@ -6125,13 +6252,10 @@ async fn simulated_data_task(state: SharedState, tick_ms: u64) {
         let mut s = state.write().await;
 
         // Issue #1004: in `auto` mode this task runs alongside `udp_receiver_task`.
-        // Once a real frame promotes `source` → "esp32", stop emitting synthetic
-        // frames so we never clobber live CSI with simulated poses. (For an
-        // explicit `--source simulated` demo, `source` stays "simulated" and the
-        // simulator keeps running — that path never binds UDP, so it is never
-        // promoted.) The task stays alive so it can resume serving if the real
-        // source later ages out to "esp32:offline".
-        if s.effective_source() == "esp32" {
+        // Once a real RF source promotes `source`, stop emitting synthetic
+        // frames so demo poses never clobber live CSI or ESP8266 RSSI telemetry.
+        // The task stays alive and resumes if the real source later ages out.
+        if matches!(s.effective_source().as_str(), "esp32" | "esp8266-rssi") {
             continue;
         }
 
@@ -6274,6 +6398,15 @@ async fn broadcast_tick_task(state: SharedState, tick_ms: u64) {
     loop {
         interval.tick().await;
         let s = state.read().await;
+        if matches!(
+            s.effective_source().as_str(),
+            "esp8266-rssi" | "esp8266-rssi:offline"
+        ) {
+            // RSSI-only observers do not produce pose/sensing_update payloads.
+            // Avoid re-broadcasting a stale CSI/simulated update under the
+            // ESP8266 source label.
+            continue;
+        }
         if let Some(ref update) = s.latest_update {
             if s.tx.receiver_count() > 0 {
                 // Re-broadcast the latest sensing_update so pose WS clients
